@@ -11,13 +11,17 @@
         textarea, select { width: 100%; padding: 12px; margin-bottom: 20px; border-radius: 8px; border: 1px solid #ddd; font-size: 16px; box-sizing: border-box; }
         button { background-color: #007aff; color: white; padding: 15px 30px; border: none; border-radius: 8px; font-size: 16px; cursor: pointer; transition: background-color 0.3s; }
         button:hover { background-color: #0056b3; }
+        .error { background: #fdecea; color: #a12622; border-radius: 8px; padding: 12px; margin-bottom: 20px; text-align: left; }
     </style>
 </head>
 <body>
     <div class="container">
         <h1>🖼️ The Pitch Visualizer</h1>
+        {% if error %}
+        <p class="error" role="alert">{{ error }}</p>
+        {% endif %}
         <form action="/generate" method="POST">
-            <textarea name="text" rows="6" placeholder="Paste your customer success story or pitch narrative here... (3-5 sentences recommended)" required></textarea>
+            <textarea name="text" rows="6" placeholder="Paste your customer success story or pitch narrative here... (3-5 sentences recommended)" required>{{ text or '' }}</textarea>
             <select name="style" required>
                 <option value="" disabled selected>Select a Visual Style</option>
                 <option value="Photorealistic">Photorealistic</option>

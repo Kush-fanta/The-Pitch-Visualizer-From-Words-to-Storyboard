@@ -24,6 +24,9 @@
     .caption p:last-child {
         margin-bottom: 0;
     }
+    .image-error {
+        background: #fdecea; color: #a12622; padding: 15px; font-size: 14px; min-height: 120px;
+    }
     .caption small {
         color: #555; /* Make the enhanced prompt slightly less prominent */
     }
@@ -37,7 +40,11 @@
     <div class="storyboard">
         {% for panel in storyboard %}
         <div class="panel">
-            <img src="data:image/jpeg;base64,{{ panel.image_data }}" alt="Generated storyboard image">
+            {% if panel.image_data %}
+            <img src="data:image/png;base64,{{ panel.image_data }}" alt="Generated storyboard image">
+            {% else %}
+            <div class="image-error" role="alert">{{ panel.image_error or "Image could not be generated." }}</div>
+            {% endif %}
                 <div class="caption">
                     <p><strong>Original:</strong> {{ panel.original_text }}</p>
                     <p><strong>Enhanced Prompt:</strong> <small>{{ panel.enhanced_prompt }}</small></p>

@@ -1,22 +1,30 @@
 import os
+import io
+import re
 import json
 import base64
-import requests
-import google.generativeai as genai
+import logging
+
 from flask import Flask, render_template, request
 from dotenv import load_dotenv
+from openai import OpenAI, OpenAIError
+from huggingface_hub import InferenceClient
 
 # Load environment variables from .env file
 load_dotenv()
 
-# --- AI & API Configuration ---
-# Configure the Gemini API client
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
-# Configure the Hugging Face Inference API
-IMAGE_MODEL_API_URL = "https://api-inference.huggingface.co/models/stabilityai/stable-diffusion-xl-base-1.0"
-huggingface_api_key = os.getenv("HUGGINGFACE_API_KEY")
-headers = {"Authorization": f"Bearer {huggingface_api_key}"}
+# --- AI & API Configuration ---
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_TEXT_MODEL = "baidu/ernie-5.5-flash-preview:free"
+DEFAULT_IMAGE_MODEL = "Qwen/Qwen-Image"
+IMAGE_TIMEOUT_SECONDS = 120  # per image
+
+
+class StoryboardError(Exception):
+    """An error whose message is safe and useful to show to the user."""
 
 
 # --- Flask App Initialization ---
@@ -24,79 +32,127 @@ app = Flask(__name__)
 
 
 # --- Core AI Functions ---
-def get_storyboard_scenes_from_gemini(text, style):
+def parse_scenes_json(raw):
+    """Parse the scene list from an LLM reply.
+
+    Accepts a bare JSON array or an object such as {"scenes": [...]}, and tolerates
+    reasoning-model output: <think> blocks, ```json fences and text around the JSON.
     """
-    Uses Gemini to perform both scene segmentation and prompt enhancement in a single call.
+    if not raw:
+        raise ValueError("empty reply")
+    t = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+    fence = re.search(r"```[a-zA-Z]*\s*(.*?)```", t, flags=re.DOTALL)
+    if fence:
+        t = fence.group(1).strip()
+    try:
+        data = json.loads(t)
+    except json.JSONDecodeError:
+        starts = [i for i in (t.find("["), t.find("{")) if i != -1]
+        if not starts:
+            raise ValueError("no JSON found in reply")
+        data, _ = json.JSONDecoder().raw_decode(t[min(starts):])
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), [data])
+    if not isinstance(data, list):
+        raise ValueError("reply JSON is not a list of scenes")
+    return [s for s in data if isinstance(s, dict)]
+
+
+def get_storyboard_scenes(text, style):
+    """
+    Uses an LLM on OpenRouter to perform both scene segmentation and prompt enhancement in a single call.
     Returns a list of dictionaries, where each dict contains a scene and an enhanced prompt.
     """
-    print("Calling Gemini with a more constrained prompt...")
+    api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if not api_key:
+        raise StoryboardError("OPENROUTER_API_KEY is not set. Add it to your .env file or host environment.")
+    model = os.getenv("OPENROUTER_MODEL") or DEFAULT_TEXT_MODEL
+
+    prompt = (
+        "Your task is to analyze the following `narrative_text` and break it into logical number of distinct visual scenes. "
+        "For each scene, you must extract the core action or description directly from the text to create a `scene_description`. "
+        "Then, expand that `scene_description` into a detailed `enhanced_prompt` for an AI image generator, matching the visual style of '{style}'. "
+        "**Do not invent new story elements that are not present in the original text.** Base all output strictly on the provided `narrative_text`. "
+        "Provide your response ONLY as a valid JSON object of the form "
+        '{{"scenes": [{{"scene_description": "...", "enhanced_prompt": "..."}}]}}.\n\n'
+        "narrative_text: '''{text}'''"
+    )
+
+    log.info("Requesting scenes from %s", model)
+    client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=api_key)
     try:
-        model = genai.GenerativeModel('gemini-1.5-flash')
-        
-        # This is our new, more direct and constrained "meta-prompt"
-        prompt = (
-            "Your task is to analyze the following `narrative_text` and break it into logical number of distinct visual scenes. "
-            "For each scene, you must extract the core action or description directly from the text to create a `scene_description`. "
-            "Then, expand that `scene_description` into a detailed `enhanced_prompt` for an AI image generator, matching the visual style of '{style}'. "
-            "**Do not invent new story elements that are not present in the original text.** Base all output strictly on the provided `narrative_text`. "
-            "Provide your response ONLY as a valid JSON array of objects, where each object has two keys: 'scene_description' and 'enhanced_prompt'.\n\n"
-            "narrative_text: '''{text}'''"
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt.format(text=text, style=style)}],
+            response_format={"type": "json_object"},
         )
+    except OpenAIError as e:
+        log.exception("Text model request failed")
+        raise StoryboardError(f"The text model request failed: {e}") from e
 
-        response = model.generate_content(prompt.format(text=text, style=style))
-        
-        # Clean up the response and parse the JSON
-        json_response = response.text.strip().replace("```json", "").replace("```", "")
-        scenes = json.loads(json_response)
-        
-        print("Successfully got scenes from Gemini.")
-        return scenes
-
-    except Exception as e:
-        print(f"Error getting scenes from Gemini: {e}")
-        return [] # Return an empty list on failure
-
-def generate_image(prompt):
-    """Generates an image using the Hugging Face Inference API."""
-    print(f"Generating image for prompt: {prompt}")
+    raw = response.choices[0].message.content if response.choices else None
     try:
-        response = requests.post(IMAGE_MODEL_API_URL, headers=headers, json={"inputs": prompt}, timeout=120)
-        response.raise_for_status() # Raise an exception for bad status codes
-        
-        image_bytes = response.content
-        image_base64 = base64.b64encode(image_bytes).decode('utf-8')
-        
-        print("Image generated successfully.")
-        return image_base64
-    except requests.exceptions.RequestException as e:
-        print(f"Error generating image: {e}")
-        return None # Return None if image generation fails
+        scenes = parse_scenes_json(raw)
+    except ValueError as e:
+        log.error("Could not parse scenes from model reply: %r", (raw or "")[:500])
+        raise StoryboardError(f"The text model returned a reply that could not be read as scenes ({e}).") from e
+
+    log.info("Got %d scenes from the text model.", len(scenes))
+    return scenes
+
+
+def generate_image(prompt, style):
+    """Generates one image with Hugging Face Inference Providers and returns it as base64 PNG.
+
+    Raises on failure so the caller can show a per-panel error.
+    """
+    token = (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_API_KEY") or "").strip()
+    if not token:
+        raise StoryboardError("HF_TOKEN is not set. Add it to your .env file or host environment.")
+    full_prompt = f"{prompt}. Visual style: {style}."
+    model = os.getenv("HF_IMAGE_MODEL") or DEFAULT_IMAGE_MODEL
+
+    log.info("Generating image with %s", model)
+    client = InferenceClient(
+        provider=os.getenv("HF_PROVIDER") or "auto",
+        api_key=token,
+        timeout=IMAGE_TIMEOUT_SECONDS,
+    )
+    image = client.text_to_image(full_prompt, model=model)
+
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
 # --- Main Application Pipeline ---
 def create_storyboard(text, style):
-    """The main pipeline that creates the storyboard data using the new Gemini function."""
+    """The main pipeline: scenes from the text model, then one image per scene."""
     storyboard_panels = []
-    
-    # Get the scenes and prompts in one go from our new smart function
-    scenes = get_storyboard_scenes_from_gemini(text, style)
-    
+    scenes = get_storyboard_scenes(text, style)
+
     for scene in scenes:
         enhanced_prompt = scene.get('enhanced_prompt')
         scene_description = scene.get('scene_description')
 
         if not enhanced_prompt or not scene_description:
-            continue # Skip if the scene data is incomplete
+            continue  # Skip if the scene data is incomplete
 
-        image_data = generate_image(enhanced_prompt)
-        
-        if image_data:
-            storyboard_panels.append({
-                "original_text": scene_description,
-                "enhanced_prompt": enhanced_prompt,
-                "image_data": image_data
-            })
-            
+        panel = {
+            "original_text": scene_description,
+            "enhanced_prompt": enhanced_prompt,
+            "image_data": None,
+            "image_error": None,
+        }
+        try:
+            panel["image_data"] = generate_image(enhanced_prompt, style)
+        except Exception as e:
+            log.exception("Image generation failed")
+            panel["image_error"] = f"Image generation failed: {str(e)[:300]}"
+        storyboard_panels.append(panel)
+
+    if not storyboard_panels:
+        raise StoryboardError("The text model did not return any usable scenes. Please try again.")
     return storyboard_panels
 
 
@@ -106,21 +162,29 @@ def home():
     """Renders the main input page."""
     return render_template('index.html')
 
+
 @app.route('/generate', methods=['POST'])
 def generate():
     """Handles the form submission and displays the storyboard."""
-    if request.method == 'POST':
-        narrative_text = request.form['text']
-        visual_style = request.form['style']
-        
-        if not narrative_text or not visual_style:
-            return render_template('index.html', error="Please provide a narrative and select a style.")
-            
+    narrative_text = (request.form.get('text') or '').strip()
+    visual_style = (request.form.get('style') or '').strip()
+
+    if not narrative_text or not visual_style:
+        return render_template('index.html', error="Please provide a narrative and select a style.",
+                               text=narrative_text), 400
+
+    try:
         storyboard_data = create_storyboard(narrative_text, visual_style)
-        
-        return render_template('storyboard.html', storyboard=storyboard_data)
+    except StoryboardError as e:
+        return render_template('index.html', error=str(e), text=narrative_text), 502
+    except Exception as e:
+        log.exception("Unexpected error while creating storyboard")
+        return render_template('index.html', error=f"Something went wrong: {e}", text=narrative_text), 500
+
+    return render_template('storyboard.html', storyboard=storyboard_data)
 
 
 # --- Main execution ---
 if __name__ == '__main__':
-    app.run(debug=True)
+    debug = os.getenv("FLASK_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+    app.run(debug=debug)
