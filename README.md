@@ -86,6 +86,18 @@ The app reads these environment variables. Locally, put them in a `.env` file ne
 | `HF_PROVIDER` | no | `auto` | Inference provider, for example `fal-ai` or `wavespeed`; `auto` lets Hugging Face choose |
 | `FLASK_DEBUG` | no | off | Set to `1` to enable Flask debug mode locally; never in production |
 
+## Deploy on Render
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Kush-fanta/The-Pitch-Visualizer-From-Words-to-Storyboard)
+
+The repo includes a [`render.yaml`](render.yaml) Blueprint that creates a free Python web service:
+
+1. Click **Deploy to Render** (or in Render: **New → Blueprint** and pick this repository).
+2. Render asks for `OPENROUTER_API_KEY` and `HF_TOKEN`; paste them and click **Deploy Blueprint**.
+3. Later changes to the keys: Render dashboard → **pitch-visualizer** → **Environment**.
+
+The service runs `gunicorn app:app` with a 600-second timeout because a storyboard generates several images in a row. Every push to `main` redeploys it. On the free plan the service sleeps after about 15 minutes without traffic, so the first request after a pause takes a little longer while it wakes up.
+
 ---
 
 ## Design Choices & Prompt Engineering
