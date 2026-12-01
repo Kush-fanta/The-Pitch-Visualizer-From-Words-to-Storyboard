@@ -7,7 +7,7 @@ import logging
 
 from flask import Flask, render_template, request
 from dotenv import load_dotenv
-from openai import OpenAI, OpenAIError
+from openai import OpenAI, OpenAIError, RateLimitError
 from huggingface_hub import InferenceClient
 
 # Load environment variables from .env file
@@ -25,6 +25,34 @@ IMAGE_TIMEOUT_SECONDS = 120  # per image
 
 class StoryboardError(Exception):
     """An error whose message is safe and useful to show to the user."""
+
+
+def _status_code(exc):
+    """HTTP status of a failed API call (openai and huggingface_hub errors), or None."""
+    return getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def describe_text_api_error(exc):
+    """Plain-language message for common OpenRouter failures, or None if it's something else."""
+    status = _status_code(exc)
+    if status == 429 or isinstance(exc, RateLimitError):
+        return ("The AI service is busy right now: the shared free quota has been used up. "
+                "Please wait a few minutes or try again later.")
+    if status in (401, 403):
+        return "The OpenRouter API key was rejected. Check OPENROUTER_API_KEY in the app's environment settings."
+    if status == 402:
+        return "The OpenRouter account is out of credits for this model. Please try again later."
+    return None
+
+
+def describe_image_api_error(exc):
+    """Plain-language message for common Hugging Face image failures, or None if it's something else."""
+    status = _status_code(exc)
+    if status in (429, 402):
+        return "Image quota reached on Hugging Face, try again later."
+    if status in (401, 403):
+        return "Hugging Face token rejected \u2014 it needs the 'Make calls to Inference Providers' permission."
+    return None
 
 
 # --- Flask App Initialization ---
@@ -88,7 +116,7 @@ def get_storyboard_scenes(text, style):
         )
     except OpenAIError as e:
         log.exception("Text model request failed")
-        raise StoryboardError(f"The text model request failed: {e}") from e
+        raise StoryboardError(describe_text_api_error(e) or f"The text model request failed: {e}") from e
 
     raw = response.choices[0].message.content if response.choices else None
     try:
@@ -148,7 +176,7 @@ def create_storyboard(text, style):
             panel["image_data"] = generate_image(enhanced_prompt, style)
         except Exception as e:
             log.exception("Image generation failed")
-            panel["image_error"] = f"Image generation failed: {str(e)[:300]}"
+            panel["image_error"] = describe_image_api_error(e) or f"Image generation failed: {str(e)[:300]}"
         storyboard_panels.append(panel)
 
     if not storyboard_panels:
